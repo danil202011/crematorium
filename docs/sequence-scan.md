@@ -11,17 +11,19 @@ spikes = lif.forward_sequence(x_seq)  # hidden
 ## Eager scan
 
 The eager reference scan is **chunked**: it runs `_SEQUENCE_SCAN_CHUNK` steps
-(8 by default) per Python iteration and scatters the results into
-preallocated `(T, B, F)` buffers, avoiding a per-step list + `torch.stack`
-copy while keeping dispatch overhead low. Tune the chunk with
+(8 by default) per Python iteration and writes each chunk directly into
+preallocated `(T, B, F)` buffers, avoiding a per-step list and temporary
+stack copy while keeping dispatch overhead low. Tune the chunk with
 `set_sequence_scan_chunk(n)`.
 
 ## Compiled scan
 
-`compile_sequence_scan()` compiles the fully unrolled T-step scan with
-`torch.compile` and routes `forward_sequence` through it. `fast_sequence_()`
-is the convenience entry point: it disables validation and installs a
-compiled scan (`mode="default"`).
+`fast_sequence_()` is the convenience entry point: it disables validation
+and installs a block-compiled scan (`mode="default"`). The sequence is cut
+into 16-step blocks (`block=`, plus a power-of-two tail), each block length
+is compiled once, and the state is threaded between blocks, so compile time
+does not depend on T. `compile_sequence_scan()` without `block=` compiles
+the fully unrolled T-step scan instead.
 
 ```python
 lif.fast_sequence_()  # validation off + compiled scan
@@ -47,12 +49,12 @@ Important properties:
 
 ## Length limits
 
-The compiled unit is the fully unrolled T-step graph, so compile time and
-peak memory grow with T: fast up to roughly T~1000, impractical
+The block-compiled scan (the `fast_sequence_()` default) has no length
+limit. The fully unrolled scan (`block=None`) does: compile time and peak
+memory grow with T - fast up to roughly T~1000, impractical
 (`RecursionError` in inductor or multi-minute compiles) past ~T=3000. This is
 inherent to fully unrolled scans - norse's compiled sequence hits the same
-wall. For long sequences, split the input into chunks and call
-`forward_sequence` per chunk with an explicit, rolling state.
+wall.
 
 ## Edge cases
 

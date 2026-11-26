@@ -87,15 +87,15 @@ class MCN(SnnModule):
         V_b: Tensor,
         V_a: Tensor,
         u: Tensor,
+        *,
+        tau_B: Tensor,
+        tau_A: Tensor,
+        tau_L: Tensor,
+        gB: Tensor,
+        gA: Tensor,
+        gL: Tensor,
+        threshold: Tensor,
     ) -> StepOutput:
-        tau_B = self.constrain("tau_B")
-        tau_A = self.constrain("tau_A")
-        tau_L = self.constrain("tau_L")
-        gB = self.constrain("gB")
-        gA = self.constrain("gA")
-        gL = self.constrain("gL")
-        threshold = self.constrain("threshold")
-
         V_b_new = (1 - 1 / tau_B) * V_b + (1 / tau_B) * x_b
         V_a_new = (1 - 1 / tau_A) * V_a + (1 / tau_A) * x_a
 

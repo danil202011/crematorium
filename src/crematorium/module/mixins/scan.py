@@ -48,7 +48,7 @@ def _store_hidden_seq_buffers(
         host._buffers[name] = _clone_last_for_buffer(t, spec)
 
 
-# In eager scans, batch this many steps into a single index_copy_ scatter so
+# In eager scans, batch this many steps into a single contiguous slice copy so
 # peak memory stays at input + output (no per-step (B, F) list held for stack).
 _SEQUENCE_SCAN_CHUNK_CTX: ContextVar[int] = ContextVar(
     "_SEQUENCE_SCAN_CHUNK", default=8
@@ -70,7 +70,7 @@ def set_sequence_scan_chunk(chunk: int) -> None:
     """
     Set the eager-scan chunk size used by ``forward_sequence``.
 
-    Chunking batches several steps into one ``index_copy_`` scatter. Larger
+    Chunking batches several steps into one contiguous slice copy. Larger
     values reduce dispatch overhead but increase peak memory; the optimal size
     depends on hardware, dtype, and batch/feature dims. Pass ``1`` to disable
     chunking.
@@ -105,10 +105,9 @@ def sequence_scan(
     ``inputs_seq`` is the canonical tuple of time-major sequences (one per
     declared input, all sharing time length ``T``).
 
-    In eager this batches ``_SEQUENCE_SCAN_CHUNK`` steps into one
-    ``index_copy_`` scatter so peak memory stays at input + output. Under
-    ``torch.compile`` it lowers to a flat fused loop; the whole scan becomes a
-    single graph.
+    In eager this batches ``_SEQUENCE_SCAN_CHUNK`` steps into one contiguous
+    slice copy so peak memory stays at input + output. Under ``torch.compile``
+    it lowers to a flat fused loop; the whole scan becomes a single graph.
     """
     T = inputs_seq[0].shape[0]
 
@@ -170,7 +169,6 @@ def sequence_scan(
             y[0] = out0[k]
 
         cur = out0[n_outputs:]
-        idx = torch.arange(T, device=inputs_seq[0].device)
         chunk = _get_sequence_scan_chunk()
         # One unbind per input yields every per-step view at once, instead of
         # a Python-level select (and an autograd SelectBackward) per step.
@@ -196,7 +194,7 @@ def sequence_scan(
                 cur = out[n_outputs:]
 
             for k, y in enumerate(ys):
-                y.index_copy_(0, idx[lo:hi], torch.stack(chunks[k]))
+                torch.stack(chunks[k], out=y[lo:hi])
 
     return (*ys, *cur)
 
@@ -310,18 +308,24 @@ class BlockScan:
     ) -> tuple[Tensor, ...]:
         time = inputs_seq[0].shape[0]
         n_out = self.n_outputs
-        # With autograd on, chunk outputs are concatenated (cat is
-        # differentiable); without it they are copied into a preallocated
-        # buffer so peak memory stays at one output sequence plus one chunk.
-        collect = torch.is_grad_enabled()
+        # Recording chunk outputs are concatenated (cat is differentiable);
+        # otherwise they are written into one preallocated output buffer.
+        # Detect recording from the actual result, not merely grad mode:
+        # frozen inference with grad enabled must use the non-recording path.
+        collect: Optional[bool] = None
         parts: list[list[Tensor]] = [[] for _ in range(n_out)]
         ys: list[Tensor] = []
         state = tuple(state0)
         lo = 0
+        sizes = _block_sizes(time, self.block)
 
-        for size in _block_sizes(time, self.block):
+        for size in sizes:
             chunk = tuple(seq[lo : lo + size] for seq in inputs_seq)
             out = self._for_size(size)(chunk, state)
+            if collect is None:
+                collect = _records_grad(out[:n_out], out[n_out:])
+                if len(sizes) == 1 and not collect and not self.needs_clone:
+                    return out
 
             for k in range(n_out):
                 if collect:
@@ -505,8 +509,12 @@ class SequenceScanMixin(ForwardMixin):
         # once on the first timestep, then run the core step (``_step``, the
         # output contract check and post-step hooks) per timestep.
         self._cr_check_explicit_inputs(tuple(seq[0] for seq in inputs_seq), state0)
+        # Parameters do not change inside a scan: resolve the constrained
+        # values once and hand the same mapping to every timestep.
+        params = self._cr_resolve_params()
+        core = self._cr_forward_core
         return sequence_scan(
-            self._cr_forward_core,
+            lambda inputs, state: core(inputs, state, params),
             inputs_seq,
             state0,
             len(self._cr_output_names),
@@ -620,7 +628,7 @@ class SequenceScanMixin(ForwardMixin):
             compiled_pure: Callable[..., tuple[Tensor, ...]] = (
                 BlockScan(self._cr_scan, block, n_outputs, False, kwargs)
                 if block is not None
-                else torch.compile(_pure_hidden, **kwargs)
+                else torch.compile(_fresh_code(_pure_hidden), **kwargs)
             )
 
             def _cr_compiled_hidden(
@@ -678,7 +686,9 @@ class SequenceScanMixin(ForwardMixin):
             self._cr_compiled_sequence = _cr_compiled_blocks
             return self
 
-        compiled = torch.compile(self._cr_reference_sequence_scan, **kwargs)
+        compiled = torch.compile(
+            _fresh_code(self._cr_reference_sequence_scan), **kwargs
+        )
 
         def _cr_compiled(
             x_seq: InputTensor,

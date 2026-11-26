@@ -18,6 +18,7 @@ from .neurons import (
     ALIF,
     HH,
     Izhikevich,
+    LI,
     LIF,
     MCN,
     SRM0,
@@ -27,6 +28,7 @@ from .neurons import (
 __all__ = [
     "ALIF",
     "HH",
+    "LI",
     "LIF",
     "MCN",
     "SRM0",

@@ -49,9 +49,7 @@ class MyLIF(SnnModule):
         spk = SnnModule.OutputSpec(differentiable=False)
         mem = SnnModule.StateSpec(reset=Reset.subtract("threshold"))
 
-    def _step(self, x, mem):
-        beta = self.constrain("beta")
-        threshold = self.constrain("threshold")
+    def _step(self, x, mem, *, beta, threshold):
         mem = beta * mem + x
         spk = self.spike_grad(mem - threshold)
         return spk, mem
@@ -61,10 +59,14 @@ From that declaration the framework derives everything else:
 
 - `Params` entries become constructor kwargs and `nn.Parameter`s. Each has
   `learnable_<name>`, `force_learn_<name>`, and `<name>_constraint`
-  overrides. Read values in `_step` with `self.constrain(name)` (one value
-  by name) or `self.constrained_dict()` (the whole mapping). Constraints
-  apply **only to learnable params**: a fixed param is used raw, a learnable
-  one is clamped every step.
+  overrides. `_step` reads them as **keyword-only arguments** named after
+  the Params (or Constants) it needs; the framework injects the constrained
+  values. A misspelled name, or a positional arity that does not match the
+  declared inputs and states, fails when the class is created, not on the
+  first forward call. (`self.constrain(name)` still works anywhere.)
+  Constraints apply **only to learnable params**: a fixed param is used raw,
+  a learnable one is clamped once per step, and once per scan inside
+  `forward_sequence`.
 - `Specs` entries are `OutputSpec` (returned, not recurrent) or `StateSpec`
   (recurrent state, threaded through `_step`). `StateSpec(shape=...)` can
   decouple a state shape from the input shape, and can follow any named
@@ -183,10 +185,12 @@ Without it the second `backward()` fails. Details in
   `set_validation()` / `no_validation()`. Cost is ~10-20% in eager mode
   and ~zero compiled. Disable it only for long-running, stable training
   runs, where you are sure NOTHING will change and everything will be stable.
-- **Long sequences** - the compiled scan is a fully unrolled T-step graph,
-  so compilation cost and memory grow with T (fast up to ~T=1000,
-  impractical past ~T=3000). Chunk the input for very long sequences, or
-  tune the eager scan with `set_sequence_scan_chunk(n)`.
+- **Long sequences** - `fast_sequence_()` compiles the scan in 16-step
+  blocks and threads the state between them, so compile cost does not grow
+  with T and the same few graphs serve any sequence length. Only
+  `fast_sequence_(block=None)` / `compile_sequence_scan()` build the fully
+  unrolled T-step graph (fast up to ~T=1000, impractical past ~T=3000).
+  Tune the eager scan with `set_sequence_scan_chunk(n)`.
 - **CUDA graphs** - supported in explicit mode (`init_hidden=False`;
   outputs are cloned on return under `mode="reduce-overhead"` /
   `"max-autotune"`). Hidden mode refuses graph modes with a clear error:
@@ -268,7 +272,32 @@ snnTorch has no sequence module, so it runs the canonical per-step loop
 with explicit membrane state (the `step loop` rows); `torch.compile`
 stalls on that Python loop, so the eager loop is the comparable row.
 
-Reproduce either table:
+### Training (forward + backward)
+
+The tables above time inference under `no_grad`. This one times BPTT:
+`Linear(F,F) -> LIF` x2 `-> Linear(F,10) -> LIF`, T=500, loss = mean output
+spike rate, learnable `beta`/`threshold` where the library supports it.
+Eager mode only, `NVIDIA GeForce RTX 3060` under Windows, GPU shared with
+other processes (one data point, not evidence; no Triton on Windows, so
+neither crematorium's nor SpikingJelly's compiled/kernel paths are measured
+here).
+
+| library                          | B=32, F=512 ms | B=64, F=2048 ms | peak MiB (F=2048) |
+| -------------------------------- | -------------- | --------------- | ----------------- |
+| crematorium, learnable params    | 817            | 1142            | 2051              |
+| crematorium, fixed params        | 453            | 712             | 1301              |
+| spikingjelly 2.0 multi-step      | 1097           | 1404            | 2300              |
+| snntorch per-step loop           | 1873           | 1960            | 2365              |
+| norse                            | 1705           | 4208            | 2868              |
+
+SpikingJelly's and Norse's rows train weights only (their LIF parameters
+are fixed), so the like-for-like row is `crematorium, fixed params`.
+
+```bash
+uv run --group bench python benchmarks/bench_training.py --steps 500
+```
+
+Reproduce either inference table:
 
 ```bash
 uv run --group bench python benchmarks/bench_all_vs.py --steps 1000

@@ -46,12 +46,12 @@ class Izhikevich(SnnModule):
         x: Tensor,
         v: Tensor,
         u: Tensor,
+        *,
+        a: Tensor,
+        b: Tensor,
+        v_peak: Tensor,
+        dt: float,
     ) -> StepOutput:
-        a = self.constrain("a")
-        b = self.constrain("b")
-        v_peak = self.constrain("v_peak")
-        dt = self.dt
-
         # Both updates read the pre-step potentials: each state is a pure
         # function of the step inputs, independent of the other's update.
         v_new = v + (0.04 * v**2 + 5 * v + 140 - u + x) * dt

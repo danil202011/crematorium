@@ -19,10 +19,11 @@ from crematorium.module import (
 from crematorium.module.mixins.scan import (
     DEFAULT_SCAN_BLOCK,
     BlockScan,
+    _fresh_code,
     _store_hidden_seq_buffers,
 )
 
-__all__ = ["Sequential", "is_time_distributed"]
+__all__ = ["Recurrent", "Sequential", "is_time_distributed"]
 
 
 def _scan_layer_seq(
@@ -480,13 +481,52 @@ class Sequential(CrModule):
     # The per-step dispatcher: the compiled unit for the whole network.
 
     def _step(self, x: Tensor, *state: Tensor) -> StepOutput:
+        return self._cr_walk(x, state, None)
+
+    def _cr_resolve_params(self) -> Any:
+        # One resolved mapping per stateful layer (None for stateless ones),
+        # so a scan over the stack constrains every layer's parameters once.
+        return tuple(
+            layer._cr_resolve_params()
+            if isinstance(layer, CrModule) and type(layer).forward is CrModule.forward
+            else None
+            for layer in self._layers
+        )
+
+    def _cr_forward_core(
+        self,
+        inputs: tuple[Tensor, ...],
+        state: tuple[Tensor, ...],
+        params: Any = None,
+    ) -> StepOutput:
+        # A subclass with its own _step defines its own per-step semantics.
+        if type(self)._step is not Sequential._step:
+            return super()._cr_forward_core(inputs, state, None)
+
+        out = self._cr_walk(inputs[0], state, params)
+        return self._cr_post_step(out, None)
+
+    def _cr_walk(
+        self,
+        x: Tensor,
+        state: tuple[Tensor, ...],
+        params: Any,
+    ) -> StepOutput:
         offset = 0
         next_states: list[Tensor] = []
 
-        for layer in self._layers:
+        for i, layer in enumerate(self._layers):
             if isinstance(layer, CrModule):
                 n = len(layer._cr_state_names)
-                out = layer.forward(x, *state[offset : offset + n])
+                layer_state = tuple(state[offset : offset + n])
+                if type(layer).forward is CrModule.forward:
+                    # Stock forward: enter below input canonicalization and
+                    # reuse the parameters resolved for the whole scan.
+                    out = layer._cr_forward_explicit(
+                        (x,), layer_state, None if params is None else params[i]
+                    )
+                else:
+                    out = layer.forward(x, *layer_state)
                 assert isinstance(out, tuple)
                 x = out[0]
                 next_states.extend(out[1:])
@@ -873,10 +913,7 @@ class Sequential(CrModule):
         compiled: Any = (
             self._cr_block_compiled_scan(block, needs_clone, kwargs)
             if block is not None
-            else torch.compile(
-                lambda inputs_seq, state: self._cr_scan(inputs_seq, state),
-                **kwargs,
-            )
+            else torch.compile(_fresh_code(self._cr_scan), **kwargs)
         )
 
         def _cr_compiled(
@@ -931,3 +968,145 @@ class Sequential(CrModule):
 
 
 setattr(Sequential, "__signature__", _SEQUENTIAL_SIG)  # noqa: B010
+
+
+_RECURRENT_SIG = inspect.Signature(
+    [
+        inspect.Parameter("cell", inspect.Parameter.POSITIONAL_OR_KEYWORD),
+        inspect.Parameter("feedback", inspect.Parameter.POSITIONAL_OR_KEYWORD),
+        inspect.Parameter("init_hidden", inspect.Parameter.KEYWORD_ONLY, default=False),
+        inspect.Parameter("validate", inspect.Parameter.KEYWORD_ONLY, default=None),
+    ]
+)
+
+
+class Recurrent(CrModule):
+    """
+    Feed a stateful layer's previous output back into its input.
+
+        rnn = Recurrent(LIF(), nn.Linear(128, 128, bias=False))
+
+    Per timestep::
+
+        y[t] = cell(x[t] + feedback(y[t - 1]))
+
+    ``cell`` is a single-input, single-output ``CrModule`` whose output has
+    the shape of its input (every neuron in ``crematorium.snn``).
+    ``feedback`` is any stateless ``nn.Module`` mapping that shape to itself:
+    a ``Linear`` gives a fully recurrent layer, ``nn.Identity`` a plain
+    self-loop. ``y[-1]`` is zero.
+
+    The wrapper is itself a single-input, single-output ``CrModule``: it
+    scans, compiles, runs in hidden or explicit mode and stacks inside
+    ``Sequential`` like any neuron. Its state is the previous output
+    (``rec``) followed by the cell's own states; the cell's resets and
+    parameter constraints apply unchanged.
+    """
+
+    _cr_output_names: tuple[str, ...]  # pyright: ignore[reportIncompatibleVariableOverride]
+    _cr_output_specs: tuple[OutputSpec, ...]  # pyright: ignore[reportIncompatibleVariableOverride]
+    _cr_state_names: tuple[str, ...]  # pyright: ignore[reportIncompatibleVariableOverride]
+    _cr_state_specs: tuple[StateSpec, ...]  # pyright: ignore[reportIncompatibleVariableOverride]
+    _cr_spec_entries: tuple[tuple[str, Any], ...]  # pyright: ignore[reportIncompatibleVariableOverride]
+
+    def __init__(
+        self,
+        cell: CrModule,
+        feedback: nn.Module,
+        *,
+        init_hidden: bool = False,
+        validate: Optional[bool] = None,
+    ) -> None:
+        super().__init__(init_hidden=init_hidden, validate=validate)
+
+        if not isinstance(cell, CrModule):
+            raise TypeError(
+                f"Recurrent cell must be a CrModule, got {type(cell).__name__}"
+            )
+        if isinstance(feedback, CrModule) or not isinstance(feedback, nn.Module):
+            raise TypeError(
+                f"Recurrent feedback must be a stateless nn.Module, "
+                f"got {type(feedback).__name__}"
+            )
+        if cell.init_hidden:
+            raise ValueError(
+                f"recurrent cell {type(cell).__name__} is in init_hidden=True "
+                f"mode; Recurrent owns the state, pass init_hidden=False"
+            )
+        if len(cell._cr_input_names) != 1 or len(cell._cr_output_specs) != 1:
+            raise ValueError(
+                f"Recurrent requires a single-input, single-output cell; "
+                f"{type(cell).__name__} declares {len(cell._cr_input_names)} "
+                f"input(s) and {len(cell._cr_output_specs)} output(s)"
+            )
+
+        self.cell = cell
+        self.feedback = feedback
+
+        output_spec = OutputSpec()
+        state_entries: list[tuple[str, StateSpec]] = [("rec", StateSpec())]
+        for name, spec in cell._cr_spec_entries:
+            if isinstance(spec, StateSpec):
+                state_entries.append(
+                    (
+                        f"cell_{name}",
+                        StateSpec(
+                            default=cell._cr_resolve_default(spec.default),
+                            differentiable=spec.differentiable,
+                            shape=spec.shape,
+                        ),
+                    )
+                )
+
+        object.__setattr__(self, "_cr_output_names", ("y",))
+        object.__setattr__(self, "_cr_output_specs", (output_spec,))
+        object.__setattr__(
+            self, "_cr_state_names", tuple(name for name, _ in state_entries)
+        )
+        object.__setattr__(
+            self, "_cr_state_specs", tuple(spec for _, spec in state_entries)
+        )
+        object.__setattr__(
+            self, "_cr_spec_entries", (("y", output_spec), *state_entries)
+        )
+
+    def _cr_resolve_params(self) -> Any:
+        return self.cell._cr_resolve_params()
+
+    def _cr_recur(
+        self, x: Tensor, state: tuple[Tensor, ...], params: Any
+    ) -> StepOutput:
+        out = self.cell._cr_forward_explicit(
+            (x + self.feedback(state[0]),), tuple(state[1:]), params
+        )
+        return (out[0], out[0], *out[1:])
+
+    def _step(self, x: Tensor, *state: Tensor) -> StepOutput:
+        return self._cr_recur(x, state, None)
+
+    def _cr_forward_core(
+        self,
+        inputs: tuple[Tensor, ...],
+        state: tuple[Tensor, ...],
+        params: Any = None,
+    ) -> StepOutput:
+        if type(self)._step is not Recurrent._step:
+            return super()._cr_forward_core(inputs, state, None)
+
+        return self._cr_post_step(self._cr_recur(inputs[0], state, params), None)
+
+    def fast_sequence_(
+        self,
+        compile_scan: bool = True,
+        block: Optional[int] = DEFAULT_SCAN_BLOCK,
+        **compile_kwargs: Any,
+    ) -> "Recurrent":
+        self.cell.validate = False
+        super().fast_sequence_(compile_scan, block, **compile_kwargs)
+        return self
+
+    def extra_repr(self) -> str:
+        return f"init_hidden={self.init_hidden}"
+
+
+setattr(Recurrent, "__signature__", _RECURRENT_SIG)  # noqa: B010

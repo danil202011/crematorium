@@ -49,13 +49,14 @@ class SRM0(SnnModule):
         x: Tensor,
         mem: Tensor,
         adapt: Tensor,
+        *,
+        tau_mem: Tensor,
+        tau_ref: Tensor,
+        threshold: Tensor,
+        dt: float,
     ) -> StepOutput:
-        tau_mem = self.constrain("tau_mem")
-        tau_ref = self.constrain("tau_ref")
-        threshold = self.constrain("threshold")
-
-        decay_mem = (-self.dt / tau_mem).exp()
-        decay_ref = (-self.dt / tau_ref).exp()
+        decay_mem = (-dt / tau_mem).exp()
+        decay_ref = (-dt / tau_ref).exp()
 
         mem = mem * decay_mem + x
         spk = self.spike_grad(mem - (threshold + adapt))

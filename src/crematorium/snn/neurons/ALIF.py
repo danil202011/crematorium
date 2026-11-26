@@ -52,12 +52,12 @@ class ALIF(SnnModule):
         x: Tensor,
         mem: Tensor,
         adapt: Tensor,
+        *,
+        beta: Tensor,
+        threshold: Tensor,
+        beta_a: Tensor,
+        tau_a: Tensor,
     ) -> StepOutput:
-        beta = self.constrain("beta")
-        threshold = self.constrain("threshold")
-        beta_a = self.constrain("beta_a")
-        tau_a = self.constrain("tau_a")
-
         mem = mul_add(beta, mem, x)
         spk = self.spike_grad(mem - mul_add(beta_a, adapt, threshold))
         adapt = mul_add(tau_a, adapt, spk)

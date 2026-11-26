@@ -25,6 +25,25 @@ from .validation import (
 # for _cr_fwd_explicit instead of redeclaring it as a stub.
 
 
+_SAFE_EXP_MAX_ARGS: dict[tuple[torch.dtype, torch.device], Tensor] = {}
+
+
+def _safe_exp_max_arg(dtype: torch.dtype, device: torch.device) -> Tensor:
+    """Return the finite-exp bound without recreating a device scalar per step."""
+    if torch.compiler.is_compiling():
+        # Keep the scalar inside the graph so Dynamo can fold it.
+        bound = torch.tensor(torch.finfo(dtype).max, dtype=dtype, device=device)
+        return torch.log(bound) - 1
+
+    key = (dtype, device)
+    max_arg = _SAFE_EXP_MAX_ARGS.get(key)
+    if max_arg is None:
+        bound = torch.tensor(torch.finfo(dtype).max, dtype=dtype, device=device)
+        max_arg = torch.log(bound) - 1
+        _SAFE_EXP_MAX_ARGS[key] = max_arg
+    return max_arg
+
+
 class ForwardMixin(StateMixin):
     init_hidden: bool
     size: Optional[int]
@@ -38,6 +57,11 @@ class ForwardMixin(StateMixin):
     _cr_spec_entries: ClassVar[tuple[tuple[str, Spec], ...]]
     _buffers: dict[str, Optional[Tensor]]
     _cr_hook_post_steps: ClassVar[tuple[Callable[..., Any], ...]]
+    _cr_hook_post_params: ClassVar[tuple[bool, ...]]
+    _cr_step_kwonly: ClassVar[tuple[str, ...]]
+    _cr_par_names: tuple[str, ...]
+    _cr_par_exact: bool
+    _cr_resolve_params: Callable[[], Any]
 
     @staticmethod
     def safe_exp(t: Tensor) -> Tensor:
@@ -49,8 +73,7 @@ class ForwardMixin(StateMixin):
         nor its gradient ever overflows for any dtype. Matches ``exp`` wherever
         the plain exponential is safely below the dtype maximum.
         """
-        bound = torch.tensor(torch.finfo(t.dtype).max, dtype=t.dtype, device=t.device)
-        max_arg = torch.log(bound) - 1
+        max_arg = _safe_exp_max_arg(t.dtype, t.device)
         return torch.clamp(t, max=max_arg).exp()
 
     def _cr_hidden_step(self, inputs: tuple[Tensor, ...]) -> StepOutput:
@@ -80,7 +103,7 @@ class ForwardMixin(StateMixin):
 
         return out[:n_outputs]
 
-    def _cr_post_step(self, out: StepOutput) -> StepOutput:
+    def _cr_post_step(self, out: StepOutput, params: Any = None) -> StepOutput:
         """
         Driver applied to the raw output of ``_step`` before it is returned
         or stored.
@@ -94,8 +117,15 @@ class ForwardMixin(StateMixin):
         so a bad hook returning the wrong type or arity fails loudly in
         validated mode.
         """
-        for fn in self._cr_hook_post_steps:
-            out = fn(self, out)
+        if not self._cr_hook_post_steps:
+            return out
+        # A hook declaring a third parameter also receives the mapping
+        # resolved for this step/scan (flags frozen per class next to the
+        # chain), so it never re-resolves parameters per timestep.
+        for fn, wants_params in zip(
+            self._cr_hook_post_steps, self._cr_hook_post_params, strict=True
+        ):
+            out = fn(self, out, params) if wants_params else fn(self, out)
         if is_validating(self):
             check_step_output(self, out)
         return out
@@ -104,6 +134,7 @@ class ForwardMixin(StateMixin):
         self,
         inputs: tuple[Tensor, ...],
         state: tuple[Tensor, ...],
+        params: Any = None,
     ) -> StepOutput:
         # Structural checks are O(1) against step math that is O(B*F), so
         # they stay on even when validation is off: a wrong input/state arity
@@ -112,7 +143,7 @@ class ForwardMixin(StateMixin):
         # dtype checks (and the shape checks in the hidden paths) honor the
         # validate flag.
         self._cr_check_explicit_inputs(inputs, state)
-        return self._cr_forward_core(inputs, state)
+        return self._cr_forward_core(inputs, state, params)
 
     def _cr_check_explicit_inputs(
         self,
@@ -142,21 +173,39 @@ class ForwardMixin(StateMixin):
         self,
         inputs: tuple[Tensor, ...],
         state: tuple[Tensor, ...],
+        params: Any = None,
     ) -> StepOutput:
         """
         One explicit step after the input checks: ``_step``, the output
         contract check and the post-step chain. Sequence scans call this per
         timestep after checking the inputs once for the whole sequence; the
         step output arity check keeps the threaded state arity valid.
+
+        ``params`` is the mapping from ``_cr_resolve_params``. A scan
+        resolves it once and passes it to every timestep; when it is omitted
+        (single-step entry points) it is resolved here.
         """
-        out = self._step(*inputs, *state)
+        if self._cr_par_names:
+            if params is None:
+                params = self._cr_resolve_params()
+            kwonly = self._cr_step_kwonly
+            if not kwonly:
+                out = self._step(*inputs, *state)
+            elif self._cr_par_exact:
+                out = self._step(*inputs, *state, **params)
+            else:
+                out = self._step(
+                    *inputs, *state, **{name: params[name] for name in kwonly}
+                )
+        else:
+            out = self._step(*inputs, *state)
 
         # Runtime contract check: a user-authored _step may return a
         # non-tuple despite the annotation, so this is reachable in fast
         # mode too and must not be gated on the validate flag.
         check_step_output(self, out)
 
-        return self._cr_post_step(out)
+        return self._cr_post_step(out, params)
 
     def forward(
         self,

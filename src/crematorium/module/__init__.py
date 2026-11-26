@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import inspect
 from typing import Any, Callable, ClassVar, Optional, Self
 
 import torch.nn as nn
 
-from .collection import collect_metadata, generate_signature
+from .collection import collect_metadata, collect_step_kwonly, generate_signature
 from .construction import (
     build_params,
     _cr_install_constrained,
@@ -208,6 +209,7 @@ class CrModule(
     # redefining the same hook name replaces the parent entry). Hot paths
     # iterate these tuples instead of resolving super()/getattr per call.
     _cr_hook_post_steps: ClassVar[tuple[Callable[..., Any], ...]] = ()
+    _cr_hook_post_params: ClassVar[tuple[bool, ...]] = ()
     _cr_hook_specs_steps: ClassVar[tuple[Callable[..., Any], ...]] = ()
 
     # Class construction / metadata
@@ -229,7 +231,11 @@ class CrModule(
                 elif name.startswith("_cr_hook_specs__"):
                     spec_hooks.setdefault(name, fn)
         cls._cr_hook_post_steps = tuple(post_hooks.values())
+        cls._cr_hook_post_params = tuple(
+            len(inspect.signature(fn).parameters) >= 3 for fn in post_hooks.values()
+        )
         cls._cr_hook_specs_steps = tuple(spec_hooks.values())
+        cls._cr_step_kwonly = collect_step_kwonly(cls)
 
     # Construction
 
@@ -269,6 +275,7 @@ class CrModule(
 
         self._cr_constraints: tuple[Constraint, ...] = tuple(constraint_fns)
         _cr_install_constrained(self)
+        self._cr_par_freeze()
         self._cr_process_spec_extensions()
 
     def __deepcopy__(self, memo: dict[int, Any]) -> Self:

@@ -56,14 +56,14 @@ class TwoCompartment(SnnModule):
         x: Tensor,
         v_soma: Tensor,
         v_dend: Tensor,
+        *,
+        gL: Tensor,
+        g_c: Tensor,
+        C: Tensor,
+        EL: Tensor,
+        threshold: Tensor,
+        dt: float,
     ) -> StepOutput:
-        gL = self.constrain("gL")
-        g_c = self.constrain("g_c")
-        C = self.constrain("C")
-        EL = self.constrain("EL")
-        threshold = self.constrain("threshold")
-        dt = self.dt
-
         # Both updates read the pre-step potentials: each state is a pure
         # function of the step inputs, independent of the other's update.
         v_soma_new = (

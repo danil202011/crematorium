@@ -136,10 +136,6 @@ def _cr_install_constrained(module: CrModule) -> None:
     No ``exec`` and no cache: the map is built per module and keeps no
     references whose lifetime could interact with GC (the old ``id()``-keyed
     cache was safe only by accident).
-
-    Constrained (non-identity) constraint callables are still exposed as
-    ``_cr_constraint_{i}`` attributes because the SNN reset codegen
-    (``ResetMixin._cr_constraint_expr``) references them.
     """
     param_names = tuple(module._cr_param_specs.keys())
 
@@ -148,10 +144,6 @@ def _cr_install_constrained(module: CrModule) -> None:
             raise ValueError(
                 f"Param name {name!r} must be a valid non-keyword Python identifier"
             )
-
-    for i, constraint in enumerate(module._cr_constraints):
-        if constraint is not identity:
-            setattr(module, f"_cr_constraint_{i}", constraint)
 
     module._cr_param_constraint_map = {
         name: None if constraint is identity else constraint

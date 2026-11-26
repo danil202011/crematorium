@@ -33,10 +33,9 @@ class LIF(SnnModule):
         spk = SnnModule.OutputSpec(differentiable=False)
         mem = SnnModule.StateSpec(reset=Reset.subtract("threshold"))
 
-    def _step(self, x: Tensor, mem: Tensor) -> StepOutput:
-        beta = self.constrain("beta")
-        threshold = self.constrain("threshold")
-
+    def _step(
+        self, x: Tensor, mem: Tensor, *, beta: Tensor, threshold: Tensor
+    ) -> StepOutput:
         mem = mul_add(beta, mem, x)
         spk = self.spike_grad(mem - threshold)
 

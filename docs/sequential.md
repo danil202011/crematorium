@@ -17,12 +17,12 @@ net = Sequential(nn.Linear(4, 8), LIF(), LIF())
 ## Shape rules
 
 Each layer maps an input shape to an output shape. Stateful layers own their
-state shapes; the container walks the whole stack on a meta-device pass
-(executes each layer's `_step` on meta tensors under `torch.random.fork_rng()`
-and a probe lock — RNG does not bleed, concurrent probes are serialized, but
-data-dependent Python branching on tensor values still fails with a
-`Sequential shape probe failed` hint) to learn the output shape and the shape
-of every state tensor.
+state shapes; the container walks the whole stack once under
+`FakeTensorMode` (each layer's `_step` runs on fake tensors, so no data is
+computed and nothing is mutated; data-dependent Python branching on tensor
+values fails with a `Sequential shape probe failed` hint) to learn the output
+shape and the shape of every state tensor. The result is cached per input
+shape.
 
 - Stateful layers must be **single-input** and **single-output** (one tensor
   per step). A layer declaring multiple inputs (e.g. `MCN`) or multiple outputs
@@ -64,8 +64,11 @@ fill the same defaults the layers themselves use.
 
 ## Compiling the whole stack
 
-`fast_sequence_()` compiles the entire network as one fused scan and disables
-validation on the container and every stateful child.
+`fast_sequence_()` compiles the network's scan and disables validation on
+the container and every stateful child. Stacks of `Linear`/element-wise
+layers run layer by layer (each stateless layer once over the whole
+sequence, each neuron as its own block-compiled scan); convolution/pooling
+stacks run as one per-timestep scan over all layers.
 
 ```python
 net.fast_sequence_()

@@ -8,7 +8,7 @@ from typing import Any
 
 import torch
 
-from crematorium import ParamSpec, StateSpec, StepOutput, identity
+from crematorium import ParamSpec, StateSpec, StepOutput
 from crematorium.module.mixins.states import StateMixin
 
 _CR_RESET_CACHE: dict[str, Any] = {}
@@ -190,22 +190,29 @@ class ResetMixin(StateMixin):
     def _cr_hook_specs__rst(self) -> None:
         self._cr_install_reset_fn()  # type: ignore[attr-defined]
 
-    def _cr_hook_post__rst(self, out: StepOutput) -> StepOutput:
+    def _cr_hook_post__rst(self, out: StepOutput, params: Any = None) -> StepOutput:
         if isinstance(out, tuple) and len(out) > 0:
             # Position-aware split: _step returns (outputs..., states...),
             # so resets apply to out[n_outputs:], never to extra outputs.
             n_out = len(self._cr_output_names)  # type: ignore[attr-defined]
             spk = out[0]
             pre_state = out[n_out:]
-            return (*out[:n_out], *self._cr_apply_resets(pre_state, spk))  # type: ignore[attr-defined]
+            return (*out[:n_out], *self._cr_apply_resets(pre_state, spk, params))  # type: ignore[attr-defined]
         return out
 
     def _cr_install_reset_fn(self) -> None:
         reset_exprs = getattr(self, "_cr_reset_exprs", {})
         if not reset_exprs:
-            self._cr_apply_resets = lambda pre_state, spk: pre_state  # type: ignore[attr-defined]
+            self._cr_apply_resets = lambda pre_state, spk, params=None: pre_state  # type: ignore[attr-defined]
             return
-        lines: list[str] = []
+        # Reset targets are read from the mapping resolved once per step or
+        # scan (``_cr_resolve_params``); a direct call without it resolves
+        # them here.
+        targets: list[str] = []
+        lines: list[str] = [
+            "if params is None:",
+            "    params = self._cr_resolve_params()",
+        ]
         for i in range(len(self._cr_state_specs)):  # type: ignore[attr-defined]
             lines.append(f"state_{i} = pre_state[{i}]")
         for i, reset_spec in reset_exprs.items():
@@ -213,7 +220,8 @@ class ResetMixin(StateMixin):
                 continue
             if reset_spec.kind in ("subtract", "set", "add"):
                 param_name = self._cr_resolve_param_name(reset_spec.target)  # type: ignore[attr-defined]
-                param_value = self._cr_constraint_expr(param_name)  # type: ignore[attr-defined]
+                targets.append(param_name)
+                param_value = f"params[{param_name!r}]"
                 lines.append(
                     f"state_{i} = _cr_reset_{reset_spec.kind}(state_{i}, spk, {param_value})"
                 )
@@ -248,7 +256,11 @@ class ResetMixin(StateMixin):
             + ", ".join(f"state_{i}" for i in range(len(self._cr_state_specs)))
             + ",)"
         )  # type: ignore[attr-defined]
-        src = "def _cr_apply_resets(self, pre_state, spk):\n    " + "\n    ".join(lines)
+        self._cr_par_request(*targets)  # type: ignore[attr-defined]
+        src = (
+            "def _cr_apply_resets(self, pre_state, spk, params=None):\n    "
+            + "\n    ".join(lines)
+        )
         cached = _CR_RESET_CACHE.get(src)
         if cached is not None:
             self._cr_apply_resets = types.MethodType(cached, self)  # type: ignore[attr-defined]
@@ -262,14 +274,6 @@ class ResetMixin(StateMixin):
         exec(src, ns)
         _CR_RESET_CACHE[src] = ns["_cr_apply_resets"]
         self._cr_apply_resets = types.MethodType(ns["_cr_apply_resets"], self)  # type: ignore[attr-defined]
-
-    def _cr_constraint_expr(self, param_name: str) -> str:
-        param_names = tuple(self._cr_param_specs.keys())  # type: ignore[attr-defined]
-        idx = param_names.index(param_name)
-        constraint = self._cr_constraints[idx]  # type: ignore[attr-defined]
-        if constraint is identity:
-            return f"self.{param_name}"
-        return f"self._cr_constraint_{idx}(self.{param_name})"
 
     def _cr_resolve_param_name(self, target: str | ParamSpec | None) -> str:
         if isinstance(target, str):

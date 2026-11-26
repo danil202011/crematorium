@@ -66,16 +66,16 @@ class AdEx(SnnModule):
         x: Tensor,
         mem: Tensor,
         adapt: Tensor,
+        *,
+        tau_m: Tensor,
+        tau_w: Tensor,
+        V_rest: Tensor,
+        V_T: Tensor,
+        delta_T: Tensor,
+        a: Tensor,
     ) -> StepOutput:
-        # Single-var access: V_reset and b are consumed by declarative resets
-        # (set/add), not by the dynamics — only the needed params resolve.
-        tau_m = self.constrain("tau_m")
-        tau_w = self.constrain("tau_w")
-        V_rest = self.constrain("V_rest")
-        V_T = self.constrain("V_T")
-        delta_T = self.constrain("delta_T")
-        a = self.constrain("a")
-
+        # V_reset and b are consumed by the declarative resets (set/add), not
+        # by the dynamics, so they are not requested here.
         dv = (
             -(mem - V_rest) + delta_T * self.safe_exp((mem - V_T) / delta_T) - adapt + x
         ) / tau_m

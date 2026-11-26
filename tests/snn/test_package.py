@@ -24,6 +24,7 @@ def test_snn_public_exports_match_all():
         "ALIF",
         "HH",
         "Izhikevich",
+        "LI",
         "LIF",
         "MCN",
         "SRM0",

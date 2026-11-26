@@ -44,7 +44,7 @@ def straight_through_surrogate(x: Tensor) -> Tensor:
     The default spike function: ``(x > 0)`` in the forward pass, and the
     unmodified gradient in the backward pass.
     """
-    if torch.is_grad_enabled():
+    if torch.is_grad_enabled() and x.requires_grad:
         return _StraightThroughSpike.apply(x)
 
     return _cr_hard_threshold(x)
@@ -84,7 +84,7 @@ def sigmoid_surrogate(beta: float = 1.0) -> Callable[[Tensor], Tensor]:
     """
 
     def surrogate(x: Tensor) -> Tensor:
-        if torch.is_grad_enabled():
+        if torch.is_grad_enabled() and x.requires_grad:
             return _SigmoidSpike.apply(x, beta)
 
         return _cr_hard_threshold(x)
@@ -122,7 +122,7 @@ def atan_surrogate(beta: float = 1.0) -> Callable[[Tensor], Tensor]:
     """
 
     def surrogate(x: Tensor) -> Tensor:
-        if torch.is_grad_enabled():
+        if torch.is_grad_enabled() and x.requires_grad:
             return _AtanSpike.apply(x, beta)
 
         return _cr_hard_threshold(x)
@@ -159,7 +159,7 @@ def triangular_surrogate(beta: float = 1.0) -> Callable[[Tensor], Tensor]:
     """
 
     def surrogate(x: Tensor) -> Tensor:
-        if torch.is_grad_enabled():
+        if torch.is_grad_enabled() and x.requires_grad:
             return _TriangularSpike.apply(x, beta)
 
         return _cr_hard_threshold(x)
@@ -199,7 +199,7 @@ def fast_sigmoid_surrogate(beta: float = 1.0) -> Callable[[Tensor], Tensor]:
     """
 
     def surrogate(x: Tensor) -> Tensor:
-        if torch.is_grad_enabled():
+        if torch.is_grad_enabled() and x.requires_grad:
             return _FastSigmoidSpike.apply(x, beta)
 
         return _cr_hard_threshold(x)

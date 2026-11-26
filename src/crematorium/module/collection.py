@@ -263,6 +263,72 @@ def collect_metadata(cls: type[CrModule]) -> None:
             )
 
 
+def collect_step_kwonly(cls: type[CrModule]) -> tuple[str, ...]:
+    """
+    Validate ``_step``'s signature against the declarations and return its
+    keyword-only parameter names.
+
+    Keyword-only parameters are the declarative way to read parameters::
+
+        def _step(self, x, mem, *, beta, threshold): ...
+
+    Each must name a declared ``Param`` (injected constrained) or
+    ``Constant`` (injected as stored). Positional parameters are the inputs
+    followed by the states; without ``*args`` their count must match the
+    declarations. Both mistakes fail here, at class creation, instead of on
+    the first forward call.
+    """
+    step = cls.__dict__.get("_step")
+    if step is None:
+        step = getattr(cls, "_step", None)
+    if not callable(step):
+        return ()
+
+    try:
+        parameters = list(inspect.signature(step).parameters.values())
+    except (TypeError, ValueError):
+        return ()
+
+    kwonly: list[str] = []
+    positional = 0
+    required = 0
+    var_positional = False
+
+    for param in parameters[1:]:  # skip self
+        if param.kind is inspect.Parameter.KEYWORD_ONLY:
+            kwonly.append(param.name)
+        elif param.kind is inspect.Parameter.VAR_POSITIONAL:
+            var_positional = True
+        elif param.kind is not inspect.Parameter.VAR_KEYWORD:
+            positional += 1
+            if param.default is inspect.Parameter.empty:
+                required += 1
+
+    known = set(cls._cr_param_specs) | set(cls._cr_constant_specs)
+    unknown = [name for name in kwonly if name not in known]
+
+    if unknown:
+        raise TypeError(
+            f"{cls.__name__}._step keyword-only parameter(s) {unknown} are not "
+            f"declared Params or Constants; declared: {sorted(known)}"
+        )
+
+    expected = len(cls._cr_input_names) + len(cls._cr_state_names)
+
+    if "_step" in cls.__dict__ and (
+        required > expected or (not var_positional and positional < expected)
+    ):
+        raise TypeError(
+            f"{cls.__name__}._step takes {positional} positional tensor "
+            f"argument(s), but the class declares {len(cls._cr_input_names)} "
+            f"input(s) {cls._cr_input_names} and {len(cls._cr_state_names)} "
+            f"state(s) {cls._cr_state_names}; _step receives the inputs "
+            f"followed by the states, in declaration order"
+        )
+
+    return tuple(kwonly)
+
+
 def generate_signature(cls: type[CrModule]) -> None:
     """
     Generate a runtime __signature__ for help(), inspect, notebooks, etc.

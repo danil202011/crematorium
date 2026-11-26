@@ -101,19 +101,23 @@ class HH(SnnModule):
         m: Tensor,
         h: Tensor,
         n: Tensor,
+        *,
+        gNa: Tensor,
+        gK: Tensor,
+        gL: Tensor,
+        ENa: Tensor,
+        EK: Tensor,
+        EL: Tensor,
+        C: Tensor,
+        threshold: Tensor,
+        dt: float,
+        substeps: int,
+        rate_cap: float,
     ) -> StepOutput:
-        gNa = self.constrain("gNa")
-        gK = self.constrain("gK")
-        gL = self.constrain("gL")
-        ENa = self.constrain("ENa")
-        EK = self.constrain("EK")
-        EL = self.constrain("EL")
-        C = self.constrain("C")
-        threshold = self.constrain("threshold")
-        dt = self.dt / self.substeps
-        cap = self.rate_cap
+        dt = dt / substeps
+        cap = rate_cap
 
-        for _ in range(self.substeps):
+        for _ in range(substeps):
             INa = gNa * (m**3) * h * (mem - ENa)
             IK = gK * (n**4) * (mem - EK)
             IL = gL * (mem - EL)

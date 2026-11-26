@@ -214,6 +214,23 @@ def test_block_no_grad_uses_preallocated_output():
         _close(blk.forward_sequence(x), ref.forward_sequence(x))
 
 
+def test_block_frozen_grad_mode_does_not_concatenate(monkeypatch):
+    def scan(inputs_seq, state):
+        (x,) = inputs_seq
+        return x * 2, state[0] + x.sum(0)
+
+    scanner = BlockScan(scan, 4, 1, False, FAST)
+
+    def unexpected_cat(*args, **kwargs):
+        raise AssertionError("non-recording blocks must not concatenate outputs")
+
+    monkeypatch.setattr(torch, "cat", unexpected_cat)
+    x = torch.ones(12, 2)
+    y, state = scanner((x,), (torch.zeros(2),))
+    _close(y, x * 2)
+    _close(state, torch.full((2,), 12.0))
+
+
 def test_fast_sequence_passes_block():
     torch.manual_seed(6)
     x = torch.randn(33, 2, 4)
