@@ -130,6 +130,21 @@ import torch.nn as nn
 net = Sequential(nn.Linear(64, 64), LIF(), nn.Linear(64, 10), LIF())
 ```
 
+Recurrent layers wrap a neuron with a feedback module, and `LI` gives a
+real-valued readout:
+
+```python
+from crematorium.nn import Recurrent
+from crematorium.snn import LI
+
+net = Sequential(
+    nn.Linear(16, 32),
+    Recurrent(LIF(), nn.Linear(32, 32, bias=False)),
+    nn.Linear(32, 4),
+    LI(),
+)
+```
+
 Note: `Sequential` threads a single tensor, so multi-input modules (like
 `MCN`) cannot be stacked inside it — compose those manually or with a
 branching container.
@@ -201,7 +216,11 @@ Without it the second `backward()` fails. Details in
 ## Included neurons and utilities
 
 - Neurons: `LIF`, `AdEx`, `ALIF`, `HH`, `Izhikevich`, `SRM0`,
-  `TwoCompartment`, `MCN` (three-compartment basal/apical/soma).
+  `TwoCompartment`, `MCN` (three-compartment basal/apical/soma), `LI`
+  (non-spiking leaky integrator readout: returns the membrane potential, for
+  real-valued outputs such as logits).
+- `Recurrent` (`crematorium.nn.Recurrent`): feeds a neuron's previous output
+  back into its input, `y[t] = cell(x[t] + feedback(y[t-1]))`.
 - `SpikeTrain` (`crematorium.util.SpikeTrain`): quantile fractions to
   Poisson population spike trains via Gaussian receptive fields, plus
   Poisson and latency encoders and `.custom(...)`; dense or event-packed

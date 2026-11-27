@@ -97,6 +97,39 @@ opt.step()
 buffers are kept out of the state dict via `get_extra_state` /
 `set_extra_state`.
 
+## Recurrent layers
+
+`crematorium.nn.Recurrent(cell, feedback)` feeds a layer's previous output
+back into its input. Per timestep:
+
+```
+y[t] = cell(x[t] + feedback(y[t - 1])),   y[-1] = 0
+```
+
+- `cell` is a single-input, single-output `CrModule` whose output has the
+  shape of its input (every neuron in `crematorium.snn`). It must be in
+  explicit mode (`init_hidden=False`); `Recurrent` owns the state.
+- `feedback` is any stateless `nn.Module` mapping that shape to itself:
+  `nn.Linear(n, n)` gives a fully recurrent layer, `nn.Identity()` a plain
+  self-loop.
+- The wrapper is itself a `CrModule`: it scans, compiles, runs in hidden or
+  explicit mode and stacks inside `Sequential` like any neuron. Its state is
+  the previous output (`rec`) followed by the cell's states (`cell_<name>`);
+  the cell's resets and constraints apply unchanged.
+
+```python
+from crematorium.nn import Recurrent, Sequential
+from crematorium.snn import LI, LIF
+
+net = Sequential(
+    nn.Linear(16, 32),
+    Recurrent(LIF(), nn.Linear(32, 32, bias=False)),
+    nn.Linear(32, 4),
+    LI(),  # non-spiking readout: returns the membrane potential
+)
+ys, *_ = net.forward_sequence(x_seq, net.initial_state((batch, 16)))
+```
+
 ## `__repr__`
 
 `repr(net)` lists each child layer with its own repr:
