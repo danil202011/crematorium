@@ -227,32 +227,6 @@ Without it the second `backward()` fails. Details in
   Poisson and latency encoders and `.custom(...)`; dense or event-packed
   GPU form. See [examples/spike_train.py](examples/spike_train.py).
 
-### Why Hodgkin-Huxley is here
-
-For machine-learning tasks you do not need it. `LIF` and `ALIF` are the
-defaults, every benchmark below uses `LIF`, and a network of them trains
-faster and usually just as well. `HH` is in the library for three other
-reasons:
-
-- **Neuroscience use.** Simple models have no ion channels, so questions
-  like "what happens to firing if the sodium conductance drops" cannot be
-  asked of them. In `HH` the conductances and reversal potentials (`gNa`,
-  `gK`, `gL`, `ENa`, `EK`, `EL`, `C`) are ordinary `Params`, so they can be
-  made learnable and fitted to a recorded voltage trace by gradient descent
-  on GPU, in batches.
-- **A test of the declarative API.** `HH` has four coupled states, stiff
-  dynamics that need `substeps`, rate functions with removable
-  singularities, and no reset rule. If that fits into one `_step` without
-  special cases in the framework, simpler neurons certainly do. `LIF` alone
-  would not have shown where the abstraction breaks.
-- **A heavy case for the compiler.** One `HH` step is dozens of elementwise
-  operations against two or three for `LIF`, so it is the neuron on which
-  compile time and block-wise compilation actually matter.
-
-The ladder is there on purpose: `LIF` -> `ALIF` / `Izhikevich` / `AdEx` ->
-`TwoCompartment` / `MCN` -> `HH`. Take the simplest one that reproduces the
-behaviour you need.
-
 ## Docs
 
 - [Execution modes: hidden vs explicit](docs/execution-modes.md)
