@@ -8,8 +8,9 @@ are described by plain nested classes (`Params`, `Specs`) and a single
 and sequence scans - is automatic.
 
 Plain PyTorch only. No custom CUDA kernels; the speed comes from
-`torch.compile` over pure Python math. Sequence scans also hold ~30% less
-memory than the snnTorch/Norse equivalents on identical hardware (see
+`torch.compile` over pure Python math. Inference-mode sequence scans also
+hold ~30% less memory than the snnTorch/Norse equivalents on identical
+hardware; in training the gap to snnTorch is ~13% (see
 [Benchmarks](#benchmarks)).
 
 ## Install
@@ -294,27 +295,68 @@ stalls on that Python loop, so the eager loop is the comparable row.
 ### Training (forward + backward)
 
 The tables above time inference under `no_grad`. This one times BPTT:
-`Linear(F,F) -> LIF` x2 `-> Linear(F,10) -> LIF`, T=500, loss = mean output
-spike rate, learnable `beta`/`threshold` where the library supports it.
-Eager mode only, `NVIDIA GeForce RTX 3060` under Windows, GPU shared with
-other processes (one data point, not evidence; no Triton on Windows, so
-neither crematorium's nor SpikingJelly's compiled/kernel paths are measured
-here).
+`Linear(F,F) -> LIF` x2 `-> Linear(F,10) -> LIF`, loss = mean output spike
+rate, learnable `beta`/`threshold` where the library supports it. Eager mode
+only, `NVIDIA GeForce RTX 3060` under Windows, re-measured 2026-12-08 with
+the GPU shared with other jobs, so absolute times are noisy and only the
+ratios inside one column mean anything (one data point, not evidence; no
+Triton on Windows, so neither crematorium's nor SpikingJelly's
+compiled/kernel paths are measured here).
 
-| library                          | B=32, F=512 ms | B=64, F=2048 ms | peak MiB (F=2048) |
-| -------------------------------- | -------------- | --------------- | ----------------- |
-| crematorium, learnable params    | 817            | 1142            | 2051              |
-| crematorium, fixed params        | 453            | 712             | 1301              |
-| spikingjelly 2.0 multi-step      | 1097           | 1404            | 2300              |
-| snntorch per-step loop           | 1873           | 1960            | 2365              |
-| norse                            | 1705           | 4208            | 2868              |
+| library                       | T=500, B=32, F=512 ms | T=1000, B=32, F=512 ms | T=500, B=64, F=2048 ms | peak MiB (F=2048) |
+| ----------------------------- | --------------------- | ---------------------- | ---------------------- | ----------------- |
+| crematorium, learnable params | 678                   | 1868                   | 1368                   | 2051              |
+| crematorium, fixed params     | 418                   | 1064                   | 855                    | 1301              |
+| spikingjelly 2.0 multi-step   | 838                   | 2481                   | 1507                   | 2300              |
+| snntorch per-step loop        | 1596                  | 4362                   | 2432                   | 2365              |
+| norse                         | 1317                  | 6259                   | 8184                   | 2868              |
 
-SpikingJelly's and Norse's rows train weights only (their LIF parameters
-are fixed), so the like-for-like row is `crematorium, fixed params`.
+How to read it:
+
+- snnTorch trains `beta`/`threshold` too, so its like-for-like row is
+  `crematorium, learnable params`: 1.8-2.4x faster per training step, with
+  ~13% less peak memory. The 2.8-4.1x you get by dividing snnTorch by the
+  `fixed params` row compares different workloads; don't quote it.
+- SpikingJelly's and Norse's rows train weights only (their LIF parameters
+  are fixed), so their like-for-like row is `crematorium, fixed params`:
+  1.8-2.3x faster than SpikingJelly eager.
+- Learnable neuron parameters still cost +60-75% in eager BPTT.
 
 ```bash
 uv run --group bench python benchmarks/bench_training.py --steps 500
 ```
+
+### Before / after the scan rewrite
+
+Same GPU and day, crematorium `8b05e67` (before `adde15f`) against current
+master, eager BPTT, B=32, F=512, forward and backward timed separately.
+
+Single `LIF` layer, fixed params, backward pass only:
+
+| T    | before ms | after ms | speedup |
+| ---- | --------- | -------- | ------- |
+| 250  | 123       | 56       | 2.2x    |
+| 500  | 422       | 107      | 3.9x    |
+| 1000 | 2036      | 231      | 8.8x    |
+| 2000 | 8076      | 522      | 15x     |
+| 4000 | 32270     | 467      | 69x     |
+
+The old scan wrote every step into a preallocated buffer while autograd was
+recording, which made backward quadratic in T (4x time per doubling above).
+Stacking the steps once makes it linear. Peak memory for the single layer
+dropped 20% (fixed params) to 29% (learnable).
+
+The three-layer network from the training table gains less, because the
+`Linear` layers dominate and the old `Sequential` did not hit the quadratic
+path: backward is 1.3-1.9x faster with fixed params and 1.1-2.3x with
+learnable ones (whole step 1.2-2.2x), and peak memory went **up** by 45-60%
+in this configuration. That is a regression to fix, not a result.
+
+Compile time: `fast_sequence_()` on a `LIF` with T=10,000 takes ~17 s for
+the first call on CPU (16-step blocks), against ~214 s for the fully
+unrolled graph at T=1,000. Compile timings for `HH` were not re-measured.
+
+Raw numbers: `benchmarks/results/bench_bptt_before_after_cuda_20261208.csv`.
 
 Reproduce either inference table:
 
